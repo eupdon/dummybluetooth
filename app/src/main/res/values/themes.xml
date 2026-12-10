@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.HidServer" parent="@android:style/Theme.Translucent.NoTitleBar">
+        <item name="android:windowDisablePreview">true</item>
+    </style>
+</resources>
