@@ -79,11 +79,13 @@ class HidForegroundService : Service() {
             if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
             when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
                 BluetoothAdapter.STATE_ON -> {
+                    host = null
                     reconnectAttempt = 0
                     registerAttempts = 0
                     registrationPending = false
                     mainHandler.removeCallbacks(registrationTimeoutRunnable)
                     connectProfile()
+                    scheduleReconnect()
                 }
                 BluetoothAdapter.STATE_OFF -> {
                     cancelReconnect()
@@ -159,10 +161,22 @@ class HidForegroundService : Service() {
             }
             return
         }
-        try {
+        val requested = try {
             adapter.getProfileProxy(this, profileListener, BluetoothProfile.HID_DEVICE)
         } catch (e: SecurityException) {
             Log.e(TAG, "Missing permission for getProfileProxy", e)
+            false
+        }
+        if (!requested) {
+            Log.w(TAG, "getProfileProxy failed; retrying")
+            mainHandler.postDelayed({ connectProfile() }, REGISTER_RETRY_DELAY_MS)
+        } else {
+            mainHandler.postDelayed({
+                if (hidDevice == null && adapter?.isEnabled == true) {
+                    Log.w(TAG, "Profile proxy callback timeout; retrying")
+                    connectProfile()
+                }
+            }, 3000L)
         }
     }
 
