@@ -1,12 +1,12 @@
 <resources>
-    <string name="app_name">Bluetooth HID Server</string>
-    <string name="notification_channel_name">Bluetooth HID server</string>
-    <string name="notification_channel_description">Keeps the Bluetooth HID keyboard registered</string>
-    <string name="notification_title">Bluetooth HID server running</string>
-    <string name="notification_waiting">Pair from iPhone Settings &gt; Bluetooth</string>
-    <string name="notification_connected">Connected to %1$s</string>
-    <string name="permission_denied">Bluetooth permissions are required.</string>
-    <string name="service_start_failed">Bluetooth HID 서비스를 시작하지 못했습니다.</string>
+    <string name="app_name">dummyblue</string>
+    <string name="notification_channel_name">dummyblue</string>
+    <string name="notification_channel_description">Bluetooth를 등록 상태로 유지합니다</string>
+    <string name="notification_title">Bluetooth HID 서버 실행 중</string>
+    <string name="notification_waiting">설정 &gt; Bluetooth에서 페어링하세요</string>
+    <string name="notification_connected">%1$s에 연결됨</string>
+    <string name="permission_denied">Bluetooth 권한이 필요합니다.</string>
+    <string name="service_start_failed">Bluetooth HID 서비스를 시작하지 못했습니다</string>
     <string name="action_pair_new_device">새 기기 페어링</string>
-    <string name="battery_optimization_rationale">핫스팟 자동화를 위해 배터리 최적화 예외가 필요합니다.</string>
+    <string name="battery_optimization_rationale">배터리 최적화 예외가 필요합니다</string>
 </resources>
