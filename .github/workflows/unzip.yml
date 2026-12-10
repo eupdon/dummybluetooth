@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       zip_file:
-        description: "Zip file path in repository"
+        description: "Zip file name in repository root"
         required: true
         default: "hid-server.zip"
 
@@ -14,11 +14,11 @@ permissions:
 jobs:
   unzip:
     runs-on: ubuntu-latest
-    env:
-      ZIP_FILE: ${{ github.event.inputs.zip_file }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Unzip
         run: |
@@ -34,8 +34,18 @@ jobs:
 
       - name: Commit extracted files
         run: |
+          ZIP_FILE="${{ github.event.inputs.zip_file }}"
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git rm --cached "$ZIP_FILE" || true
+          rm -f "$ZIP_FILE"
+
           git add -A
-          git commit -m "Extract $ZIP_FILE" || echo "No changes to commit"
-          git push
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Extract project files from $ZIP_FILE"
+            git push
+          fi
