@@ -332,9 +332,9 @@ class HidForegroundService : Service() {
         if (!adapter.isEnabled) return false
 
         val device = try {
-            adapter.bondedDevices?.firstOrNull { it.address == address }
-        } catch (e: SecurityException) {
-            Log.e(TAG, "Missing permission for bondedDevices", e)
+            adapter.getRemoteDevice(address)
+        } catch (e: IllegalArgumentException) {
+            Log.e(TAG, "Invalid saved host address: $address", e)
             null
         } ?: return false
 
@@ -386,13 +386,13 @@ class HidForegroundService : Service() {
         if (!adapter.isEnabled) return
         val address = prefs.getString(KEY_LAST_HOST, null) ?: return
         val device = try {
-            adapter.bondedDevices?.firstOrNull { it.address == address }
-        } catch (e: SecurityException) {
-            Log.e(TAG, "Missing permission for bondedDevices", e)
+            adapter.getRemoteDevice(address)
+        } catch (e: IllegalArgumentException) {
+            Log.e(TAG, "Invalid saved host address: $address", e)
             null
         }
         if (device == null) {
-            Log.w(TAG, "Last host is not bonded; waiting for new pairing")
+            Log.w(TAG, "No saved host device; waiting for new pairing")
             return
         }
 
