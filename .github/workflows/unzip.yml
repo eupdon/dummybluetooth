@@ -1,0 +1,35 @@
+name: Unzip project
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_file:
+        description: "Zip file path in repository"
+        required: true
+        default: "hid-server.zip"
+
+permissions:
+  contents: write
+
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    env:
+      ZIP_FILE: ${{ github.event.inputs.zip_file }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Unzip
+        run: |
+          test -f "$ZIP_FILE"
+          unzip -o "$ZIP_FILE" -d .
+          rm -f "$ZIP_FILE"
+
+      - name: Commit extracted files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Extract $ZIP_FILE" || echo "No changes to commit"
+          git push
