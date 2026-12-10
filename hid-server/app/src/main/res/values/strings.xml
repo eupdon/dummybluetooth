@@ -1,9 +1,0 @@
-<resources>
-    <string name="app_name">Bluetooth HID Server</string>
-    <string name="notification_channel_name">Bluetooth HID server</string>
-    <string name="notification_channel_description">Keeps the Bluetooth HID keyboard registered</string>
-    <string name="notification_title">Bluetooth HID server running</string>
-    <string name="notification_waiting">Pair from iPhone Settings &gt; Bluetooth</string>
-    <string name="notification_connected">Connected to %1$s</string>
-    <string name="permission_denied">Bluetooth permissions are required.</string>
-</resources>
