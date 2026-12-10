@@ -26,7 +26,7 @@ import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
-import java.util.concurrent.Executors
+import androidx.core.content.ContextCompat
 
 class HidForegroundService : Service() {
 
@@ -38,29 +38,63 @@ class HidForegroundService : Service() {
         const val KEY_LAST_HOST = "last_host"
         const val MAX_REGISTER_RETRIES = 5
         const val REGISTER_RETRY_DELAY_MS = 1000L
+        const val REGISTRATION_TIMEOUT_MS = 10_000L
+        const val MAX_RECONNECT_ATTEMPT = 6
+        const val RECONNECT_TIMEOUT_MS = 15_000L
     }
 
-    private val worker = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var prefs: SharedPreferences
 
     private var hidDevice: BluetoothHidDevice? = null
     private var host: BluetoothDevice? = null
+    private var appRegistered = false
     private var registerAttempts = 0
     private var registrationPending = false
+    private var reconnectAttempt = 0
+
+    private val registrationTimeoutRunnable = Runnable {
+        if (registrationPending) {
+            Log.w(TAG, "HID registration timed out; retrying")
+            registrationPending = false
+            if (!appRegistered) {
+                mainHandler.postDelayed({ registerAppWithRetry() }, REGISTER_RETRY_DELAY_MS)
+            }
+        }
+    }
+
+    private val reconnectRunnable = Runnable { attemptReconnect() }
+    private val reconnectTimeoutRunnable = Runnable {
+        if (host == null) {
+            Log.d(TAG, "Reconnect timed out; scheduling next attempt")
+            scheduleReconnect()
+        }
+    }
 
     private val adapter: BluetoothAdapter?
-        get() = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+        get() = (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
 
     private val bluetoothStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
             when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
-                BluetoothAdapter.STATE_ON -> connectProfile()
+                BluetoothAdapter.STATE_ON -> {
+                    reconnectAttempt = 0
+                    registerAttempts = 0
+                    registrationPending = false
+                    mainHandler.removeCallbacks(registrationTimeoutRunnable)
+                    connectProfile()
+                }
                 BluetoothAdapter.STATE_OFF -> {
+                    cancelReconnect()
+                    mainHandler.removeCallbacks(registrationTimeoutRunnable)
                     unregisterHid()
                     closeProfile()
                     host = null
+                    appRegistered = false
+                    reconnectAttempt = 0
+                    registerAttempts = 0
+                    registrationPending = false
                     updateNotification()
                 }
             }
@@ -71,6 +105,9 @@ class HidForegroundService : Service() {
         super.onCreate()
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         createNotificationChannel()
+        ChargingJobService.schedule(this)
+
+        if (!startForegroundCompat()) return
 
         if (!hasConnectPermission()) {
             Log.e(TAG, "BLUETOOTH_CONNECT is not granted; stopping")
@@ -78,14 +115,24 @@ class HidForegroundService : Service() {
             return
         }
 
-        startForegroundCompat()
         registerBluetoothStateReceiver()
         connectProfile()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (hasConnectPermission()) {
+            if (hidDevice == null) {
+                connectProfile()
+            } else if (!appRegistered && !registrationPending) {
+                registerAttempts = 0
+                registerAppWithRetry()
+            }
+        }
+        return START_STICKY
+    }
 
     override fun onDestroy() {
+        cancelReconnect()
         try {
             unregisterReceiver(bluetoothStateReceiver)
         } catch (e: IllegalArgumentException) {
@@ -93,19 +140,25 @@ class HidForegroundService : Service() {
         }
         unregisterHid()
         closeProfile()
-        worker.shutdown()
+        mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun connectProfile() {
+        if (!hasConnectPermission()) return
         val adapter = adapter ?: return
         if (!adapter.isEnabled) {
             Log.d(TAG, "Bluetooth is off; waiting")
             return
         }
-        if (hidDevice != null) return
+        if (hidDevice != null) {
+            if (!appRegistered && !registrationPending) {
+                registerAppWithRetry()
+            }
+            return
+        }
         try {
             adapter.getProfileProxy(this, profileListener, BluetoothProfile.HID_DEVICE)
         } catch (e: SecurityException) {
@@ -114,20 +167,34 @@ class HidForegroundService : Service() {
     }
 
     private fun closeProfile() {
-        val adapter = adapter ?: return
-        val device = hidDevice ?: return
+        if (!hasConnectPermission()) {
+            hidDevice = null
+            appRegistered = false
+            return
+        }
+        val bluetoothAdapter = adapter
+        val device = hidDevice
+        if (bluetoothAdapter == null || device == null) {
+            hidDevice = null
+            appRegistered = false
+            return
+        }
         try {
-            adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE, device)
+            bluetoothAdapter.closeProfileProxy(BluetoothProfile.HID_DEVICE, device)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to close HID profile proxy", e)
         }
         hidDevice = null
+        appRegistered = false
     }
 
     private val profileListener = object : BluetoothProfile.ServiceListener {
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
             if (profile != BluetoothProfile.HID_DEVICE) return
             hidDevice = proxy as BluetoothHidDevice
+            appRegistered = false
+            registrationPending = false
+            mainHandler.removeCallbacks(registrationTimeoutRunnable)
             registerAppWithRetry()
         }
 
@@ -135,12 +202,20 @@ class HidForegroundService : Service() {
             if (profile != BluetoothProfile.HID_DEVICE) return
             hidDevice = null
             host = null
+            appRegistered = false
             updateNotification()
+            scheduleReconnect()
         }
     }
 
     private fun registerAppWithRetry() {
-        if (registrationPending) return
+        if (appRegistered || registrationPending) return
+        if (!hasConnectPermission()) return
+        val adapter = adapter ?: return
+        if (!adapter.isEnabled) {
+            Log.d(TAG, "Bluetooth is off; skipping HID registration")
+            return
+        }
         val device = hidDevice ?: return
         if (registerAttempts >= MAX_REGISTER_RETRIES) return
         registerAttempts += 1
@@ -154,7 +229,13 @@ class HidForegroundService : Service() {
         )
 
         val sent = try {
-            device.registerApp(sdp, null, null, worker, hidCallback)
+            device.registerApp(
+                sdp,
+                null,
+                null,
+                ContextCompat.getMainExecutor(this),
+                hidCallback
+            )
         } catch (e: SecurityException) {
             Log.e(TAG, "Missing permission for registerApp", e)
             false
@@ -162,6 +243,8 @@ class HidForegroundService : Service() {
 
         if (sent) {
             registrationPending = true
+            mainHandler.removeCallbacks(registrationTimeoutRunnable)
+            mainHandler.postDelayed(registrationTimeoutRunnable, REGISTRATION_TIMEOUT_MS)
         } else {
             mainHandler.postDelayed({ registerAppWithRetry() }, REGISTER_RETRY_DELAY_MS)
         }
@@ -171,16 +254,23 @@ class HidForegroundService : Service() {
         override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
             Log.d(TAG, "onAppStatusChanged registered=$registered, device=$pluggedDevice")
             registrationPending = false
+            mainHandler.removeCallbacks(registrationTimeoutRunnable)
 
             if (registered) {
+                appRegistered = true
                 registerAttempts = 0
                 host = pluggedDevice
                 updateNotification()
-                tryAutoReconnect()
+                val connected = tryAutoReconnect()
+                if (!connected && host == null) {
+                    scheduleReconnect()
+                }
             } else {
+                appRegistered = false
                 host = null
+                cancelReconnect()
                 updateNotification()
-                if (registerAttempts < MAX_REGISTER_RETRIES) {
+                if (adapter?.isEnabled == true && registerAttempts < MAX_REGISTER_RETRIES) {
                     mainHandler.postDelayed(
                         { registerAppWithRetry() },
                         REGISTER_RETRY_DELAY_MS
@@ -193,7 +283,10 @@ class HidForegroundService : Service() {
             Log.d(TAG, "onConnectionStateChanged ${device.address}, state=$state")
             when (state) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    appRegistered = true
                     host = device
+                    reconnectAttempt = 0
+                    cancelReconnect()
                     prefs.edit().putString(KEY_LAST_HOST, device.address).apply()
                     updateNotification()
                 }
@@ -202,6 +295,7 @@ class HidForegroundService : Service() {
                         host = null
                         updateNotification()
                     }
+                    scheduleReconnect()
                 }
             }
         }
@@ -212,25 +306,108 @@ class HidForegroundService : Service() {
                 host = null
                 updateNotification()
             }
+            scheduleReconnect()
         }
     }
 
-    private fun tryAutoReconnect() {
-        if (host != null) return
-        val address = prefs.getString(KEY_LAST_HOST, null) ?: return
-        val adapter = adapter ?: return
+    private fun tryAutoReconnect(): Boolean {
+        if (!hasConnectPermission()) return false
+        if (host != null) return true
+        val address = prefs.getString(KEY_LAST_HOST, null) ?: return false
+        val adapter = adapter ?: return false
+        if (!adapter.isEnabled) return false
 
         val device = try {
             adapter.bondedDevices?.firstOrNull { it.address == address }
         } catch (e: SecurityException) {
+            Log.e(TAG, "Missing permission for bondedDevices", e)
             null
-        } ?: return
+        } ?: return false
 
-        try {
-            hidDevice?.connect(device)
+        val sent = try {
+            hidDevice?.connect(device) ?: false
         } catch (e: SecurityException) {
             Log.e(TAG, "Missing permission for connect", e)
+            false
         }
+        if (sent) {
+            mainHandler.removeCallbacks(reconnectTimeoutRunnable)
+            mainHandler.postDelayed(reconnectTimeoutRunnable, RECONNECT_TIMEOUT_MS)
+        }
+        return sent
+    }
+
+    private fun scheduleReconnect() {
+        if (!hasConnectPermission()) return
+        val adapter = adapter ?: return
+        if (!adapter.isEnabled) return
+        if (host != null) return
+        if (prefs.getString(KEY_LAST_HOST, null) == null) return
+
+        cancelReconnect()
+        val delay = reconnectDelay(reconnectAttempt)
+        reconnectAttempt = (reconnectAttempt + 1).coerceAtMost(MAX_RECONNECT_ATTEMPT)
+        Log.d(TAG, "Scheduling reconnect in ${delay}ms (attempt=$reconnectAttempt)")
+        mainHandler.postDelayed(reconnectRunnable, delay)
+    }
+
+    private fun reconnectDelay(attempt: Int): Long {
+        return when (attempt) {
+            0 -> 5_000L
+            1 -> 10_000L
+            2 -> 30_000L
+            3 -> 60_000L
+            4 -> 120_000L
+            else -> 300_000L
+        }
+    }
+
+    private fun attemptReconnect() {
+        if (!hasConnectPermission()) return
+        if (host != null) {
+            reconnectAttempt = 0
+            return
+        }
+        val adapter = adapter ?: return
+        if (!adapter.isEnabled) return
+        val address = prefs.getString(KEY_LAST_HOST, null) ?: return
+        val device = try {
+            adapter.bondedDevices?.firstOrNull { it.address == address }
+        } catch (e: SecurityException) {
+            Log.e(TAG, "Missing permission for bondedDevices", e)
+            null
+        }
+        if (device == null) {
+            Log.w(TAG, "Last host is not bonded; waiting for new pairing")
+            return
+        }
+
+        val hid = hidDevice
+        if (hid == null) {
+            Log.d(TAG, "HID profile proxy not ready; retrying profile connection")
+            connectProfile()
+            scheduleReconnect()
+            return
+        }
+
+        val sent = try {
+            hid.connect(device)
+        } catch (e: SecurityException) {
+            Log.e(TAG, "Missing permission for reconnect", e)
+            false
+        }
+        Log.d(TAG, "Reconnect attempt to ${device.address}: $sent")
+        if (sent) {
+            mainHandler.removeCallbacks(reconnectTimeoutRunnable)
+            mainHandler.postDelayed(reconnectTimeoutRunnable, RECONNECT_TIMEOUT_MS)
+        } else {
+            scheduleReconnect()
+        }
+    }
+
+    private fun cancelReconnect() {
+        mainHandler.removeCallbacks(reconnectRunnable)
+        mainHandler.removeCallbacks(reconnectTimeoutRunnable)
     }
 
     private fun unregisterHid() {
@@ -268,7 +445,7 @@ class HidForegroundService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
-    private fun startForegroundCompat() {
+    private fun startForegroundCompat(): Boolean {
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
@@ -278,12 +455,26 @@ class HidForegroundService : Service() {
                     notification,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
                 )
-            } catch (e: SecurityException) {
+                return true
+            } catch (e: Exception) {
                 Log.e(TAG, "Failed to start connectedDevice foreground service", e)
-                startForeground(NOTIFICATION_ID, notification)
+                try {
+                    startForeground(NOTIFICATION_ID, notification)
+                    return true
+                } catch (fallbackError: Exception) {
+                    Log.e(TAG, "Failed to start foreground service", fallbackError)
+                    stopSelf()
+                    return false
+                }
             }
-        } else {
+        }
+        return try {
             startForeground(NOTIFICATION_ID, notification)
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start foreground service", e)
+            stopSelf()
+            false
         }
     }
 
@@ -309,6 +500,17 @@ class HidForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val pairIntent = Intent(this, MainActivity::class.java).apply {
+            putExtra(MainActivity.EXTRA_FORCE_DISCOVERABLE, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val pairPendingIntent = PendingIntent.getActivity(
+            this,
+            1,
+            pairIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val text = if (host != null) {
             getString(R.string.notification_connected, hostName())
         } else {
@@ -320,6 +522,11 @@ class HidForegroundService : Service() {
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentIntent(contentIntent)
+            .addAction(
+                R.drawable.ic_notification,
+                getString(R.string.action_pair_new_device),
+                pairPendingIntent
+            )
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
