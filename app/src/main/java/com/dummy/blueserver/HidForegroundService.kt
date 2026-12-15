@@ -36,10 +36,12 @@ class HidForegroundService : Service() {
         const val NOTIFICATION_ID = 1001
         const val PREFS_NAME = "hid_server"
         const val KEY_LAST_HOST = "last_host"
-        const val MAX_REGISTER_RETRIES = 5
         const val REGISTER_RETRY_DELAY_MS = 1000L
         const val REGISTRATION_TIMEOUT_MS = 10_000L
         const val RECONNECT_TIMEOUT_MS = 15_000L
+        const val RECONNECT_INITIAL_DELAY_MS = 1000L
+        const val RECONNECT_READY_RETRY_MS = 1000L
+        const val PROFILE_CALLBACK_TIMEOUT_MS = 3000L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -51,22 +53,27 @@ class HidForegroundService : Service() {
     private var registerAttempts = 0
     private var registrationPending = false
     private var reconnectAttempt = 0
+    private var reconnectScheduled = false
 
     private val registrationTimeoutRunnable = Runnable {
         if (registrationPending) {
             Log.w(TAG, "HID registration timed out; retrying")
             registrationPending = false
             if (!appRegistered) {
-                mainHandler.postDelayed({ registerAppWithRetry() }, REGISTER_RETRY_DELAY_MS)
+                scheduleRegisterRetry()
             }
         }
     }
 
-    private val reconnectRunnable = Runnable { attemptReconnect() }
+    private val reconnectRunnable = Runnable {
+        reconnectScheduled = false
+        attemptReconnect()
+    }
+
     private val reconnectTimeoutRunnable = Runnable {
         if (host == null) {
             Log.d(TAG, "Reconnect timed out; scheduling next attempt")
-            scheduleReconnect()
+            scheduleReconnectBackoff()
         }
     }
 
@@ -82,9 +89,11 @@ class HidForegroundService : Service() {
                     reconnectAttempt = 0
                     registerAttempts = 0
                     registrationPending = false
+                    reconnectScheduled = false
+                    cancelReconnect()
                     mainHandler.removeCallbacks(registrationTimeoutRunnable)
                     connectProfile()
-                    scheduleReconnect()
+                    postReconnect(RECONNECT_INITIAL_DELAY_MS)
                 }
                 BluetoothAdapter.STATE_OFF -> {
                     cancelReconnect()
@@ -96,6 +105,7 @@ class HidForegroundService : Service() {
                     reconnectAttempt = 0
                     registerAttempts = 0
                     registrationPending = false
+                    reconnectScheduled = false
                     updateNotification()
                 }
             }
@@ -174,7 +184,7 @@ class HidForegroundService : Service() {
                     Log.w(TAG, "Profile proxy callback timeout; retrying")
                     connectProfile()
                 }
-            }, 3000L)
+            }, PROFILE_CALLBACK_TIMEOUT_MS)
         }
     }
 
@@ -216,7 +226,7 @@ class HidForegroundService : Service() {
             host = null
             appRegistered = false
             updateNotification()
-            scheduleReconnect()
+            postReconnect(RECONNECT_INITIAL_DELAY_MS)
         }
     }
 
@@ -229,7 +239,6 @@ class HidForegroundService : Service() {
             return
         }
         val device = hidDevice ?: return
-        if (registerAttempts >= MAX_REGISTER_RETRIES) return
         registerAttempts += 1
 
         val sdp = BluetoothHidDeviceAppSdpSettings(
@@ -258,8 +267,16 @@ class HidForegroundService : Service() {
             mainHandler.removeCallbacks(registrationTimeoutRunnable)
             mainHandler.postDelayed(registrationTimeoutRunnable, REGISTRATION_TIMEOUT_MS)
         } else {
-            mainHandler.postDelayed({ registerAppWithRetry() }, REGISTER_RETRY_DELAY_MS)
+            scheduleRegisterRetry()
         }
+    }
+
+    private fun scheduleRegisterRetry() {
+        if (appRegistered || registrationPending) return
+        val adapter = adapter ?: return
+        if (!adapter.isEnabled) return
+        mainHandler.removeCallbacks(registrationTimeoutRunnable)
+        mainHandler.postDelayed({ registerAppWithRetry() }, REGISTER_RETRY_DELAY_MS)
     }
 
     private val hidCallback = object : BluetoothHidDevice.Callback() {
@@ -275,18 +292,15 @@ class HidForegroundService : Service() {
                 updateNotification()
                 val connected = tryAutoReconnect()
                 if (!connected && host == null) {
-                    scheduleReconnect()
+                    postReconnect(RECONNECT_INITIAL_DELAY_MS)
                 }
             } else {
                 appRegistered = false
                 host = null
                 cancelReconnect()
                 updateNotification()
-                if (adapter?.isEnabled == true && registerAttempts < MAX_REGISTER_RETRIES) {
-                    mainHandler.postDelayed(
-                        { registerAppWithRetry() },
-                        REGISTER_RETRY_DELAY_MS
-                    )
+                if (adapter?.isEnabled == true) {
+                    scheduleRegisterRetry()
                 }
             }
         }
@@ -307,7 +321,7 @@ class HidForegroundService : Service() {
                         host = null
                         updateNotification()
                     }
-                    scheduleReconnect()
+                    scheduleReconnectBackoff()
                 }
             }
         }
@@ -318,7 +332,7 @@ class HidForegroundService : Service() {
                 host = null
                 updateNotification()
             }
-            scheduleReconnect()
+            scheduleReconnectBackoff()
         }
     }
 
@@ -349,16 +363,30 @@ class HidForegroundService : Service() {
         return sent
     }
 
-    private fun scheduleReconnect() {
+    private fun postReconnect(delayMs: Long) {
         if (!hasConnectPermission()) return
         val adapter = adapter ?: return
         if (!adapter.isEnabled) return
         if (host != null) return
         if (prefs.getString(KEY_LAST_HOST, null) == null) return
+        if (reconnectScheduled) return
 
-        cancelReconnect()
+        reconnectScheduled = true
+        Log.d(TAG, "Scheduling reconnect in ${delayMs}ms (attempt=$reconnectAttempt)")
+        mainHandler.postDelayed(reconnectRunnable, delayMs)
+    }
+
+    private fun scheduleReconnectBackoff() {
+        if (!hasConnectPermission()) return
+        val adapter = adapter ?: return
+        if (!adapter.isEnabled) return
+        if (host != null) return
+        if (prefs.getString(KEY_LAST_HOST, null) == null) return
+        if (reconnectScheduled) return
+
         val delay = reconnectDelay(reconnectAttempt)
         reconnectAttempt += 1
+        reconnectScheduled = true
         Log.d(TAG, "Scheduling reconnect in ${delay}ms (attempt=$reconnectAttempt)")
         mainHandler.postDelayed(reconnectRunnable, delay)
     }
@@ -398,7 +426,7 @@ class HidForegroundService : Service() {
         if (hid == null) {
             Log.d(TAG, "HID profile proxy not ready; retrying profile connection")
             connectProfile()
-            scheduleReconnect()
+            postReconnect(RECONNECT_READY_RETRY_MS)
             return
         }
 
@@ -413,11 +441,12 @@ class HidForegroundService : Service() {
             mainHandler.removeCallbacks(reconnectTimeoutRunnable)
             mainHandler.postDelayed(reconnectTimeoutRunnable, RECONNECT_TIMEOUT_MS)
         } else {
-            scheduleReconnect()
+            scheduleReconnectBackoff()
         }
     }
 
     private fun cancelReconnect() {
+        reconnectScheduled = false
         mainHandler.removeCallbacks(reconnectRunnable)
         mainHandler.removeCallbacks(reconnectTimeoutRunnable)
     }
