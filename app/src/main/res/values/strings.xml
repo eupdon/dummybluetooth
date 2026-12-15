@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">블루투스 HID 서버</string>
+    <string name="app_name">dummybluetooth</string>
     <string name="notification_channel_name">블루투스 HID 서버</string>
     <string name="notification_channel_description">블루투스 HID 키보드를 등록 상태로 유지합니다</string>
     <string name="notification_title">블루투스 HID 서버 실행 중</string>
