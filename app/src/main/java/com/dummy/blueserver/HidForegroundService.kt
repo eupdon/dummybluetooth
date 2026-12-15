@@ -39,7 +39,6 @@ class HidForegroundService : Service() {
         const val MAX_REGISTER_RETRIES = 5
         const val REGISTER_RETRY_DELAY_MS = 1000L
         const val REGISTRATION_TIMEOUT_MS = 10_000L
-        const val MAX_RECONNECT_ATTEMPT = 6
         const val RECONNECT_TIMEOUT_MS = 15_000L
     }
 
@@ -107,7 +106,6 @@ class HidForegroundService : Service() {
         super.onCreate()
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         createNotificationChannel()
-        ChargingJobService.schedule(this)
 
         if (!startForegroundCompat()) return
 
@@ -360,7 +358,7 @@ class HidForegroundService : Service() {
 
         cancelReconnect()
         val delay = reconnectDelay(reconnectAttempt)
-        reconnectAttempt = (reconnectAttempt + 1).coerceAtMost(MAX_RECONNECT_ATTEMPT)
+        reconnectAttempt += 1
         Log.d(TAG, "Scheduling reconnect in ${delay}ms (attempt=$reconnectAttempt)")
         mainHandler.postDelayed(reconnectRunnable, delay)
     }
@@ -514,17 +512,6 @@ class HidForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val pairIntent = Intent(this, MainActivity::class.java).apply {
-            putExtra(MainActivity.EXTRA_FORCE_DISCOVERABLE, true)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        }
-        val pairPendingIntent = PendingIntent.getActivity(
-            this,
-            1,
-            pairIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
         val text = if (host != null) {
             getString(R.string.notification_connected, hostName())
         } else {
@@ -536,11 +523,6 @@ class HidForegroundService : Service() {
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentIntent(contentIntent)
-            .addAction(
-                R.drawable.ic_notification,
-                getString(R.string.action_pair_new_device),
-                pairPendingIntent
-            )
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
