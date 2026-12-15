@@ -4,14 +4,10 @@ import android.Manifest
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.PowerManager
-import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
 import androidx.core.content.ContextCompat
@@ -22,25 +18,19 @@ class MainActivity : Activity() {
         private const val REQUEST_REQUIRED_PERMISSIONS = 100
         private const val REQUEST_NOTIFICATION_PERMISSION = 101
         private const val REQUEST_DISCOVERABLE = 102
-        private const val REQUEST_BATTERY_OPTIMIZATION = 103
 
         private const val PREFS_NAME = "hid_server"
         private const val KEY_LAST_HOST = "last_host"
         private const val KEY_DISCOVERABLE_REQUESTED = "discoverable_requested"
         private const val KEY_NOTIFICATION_ASKED = "notification_permission_asked"
-        private const val KEY_BATTERY_OPTIMIZATION_ASKED = "battery_optimization_asked"
 
         private const val DISCOVERABLE_SECONDS = 300
-
-        const val EXTRA_FORCE_DISCOVERABLE = "com.dummy.blueserver.EXTRA_FORCE_DISCOVERABLE"
     }
 
     private val prefs by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
-    private var forceDiscoverable = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        forceDiscoverable = intent.getBooleanExtra(EXTRA_FORCE_DISCOVERABLE, false)
 
         val missing = requiredPermissions().filterNot(::isGranted)
         if (missing.isNotEmpty()) {
@@ -67,14 +57,13 @@ class MainActivity : Activity() {
                 }
                 afterRequiredPermissions()
             }
-            REQUEST_NOTIFICATION_PERMISSION -> maybeRequestBatteryOptimization()
+            REQUEST_NOTIFICATION_PERMISSION -> maybeRequestDiscoverable()
         }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         when (requestCode) {
-            REQUEST_BATTERY_OPTIMIZATION -> maybeRequestDiscoverable()
             REQUEST_DISCOVERABLE -> finish()
         }
     }
@@ -94,13 +83,13 @@ class MainActivity : Activity() {
 
     private fun maybeRequestNotificationPermission() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            maybeRequestBatteryOptimization()
+            maybeRequestDiscoverable()
             return
         }
 
         val permission = Manifest.permission.POST_NOTIFICATIONS
         if (isGranted(permission) || prefs.getBoolean(KEY_NOTIFICATION_ASKED, false)) {
-            maybeRequestBatteryOptimization()
+            maybeRequestDiscoverable()
             return
         }
 
@@ -108,46 +97,22 @@ class MainActivity : Activity() {
         requestPermissions(arrayOf(permission), REQUEST_NOTIFICATION_PERMISSION)
     }
 
-    private fun maybeRequestBatteryOptimization() {
-        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val exempt = powerManager.isIgnoringBatteryOptimizations(packageName)
-        if (exempt || prefs.getBoolean(KEY_BATTERY_OPTIMIZATION_ASKED, false)) {
-            maybeRequestDiscoverable()
-            return
-        }
-
-        prefs.edit().putBoolean(KEY_BATTERY_OPTIMIZATION_ASKED, true).apply()
-        Toast.makeText(this, R.string.battery_optimization_rationale, Toast.LENGTH_LONG).show()
-
-        try {
-            val intent = Intent(
-                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                Uri.parse("package:$packageName")
-            )
-            startActivityForResult(intent, REQUEST_BATTERY_OPTIMIZATION)
-        } catch (e: Exception) {
-            maybeRequestDiscoverable()
-        }
-    }
-
     private fun maybeRequestDiscoverable() {
         val lastHost = prefs.getString(KEY_LAST_HOST, null)
         val alreadyRequested = prefs.getBoolean(KEY_DISCOVERABLE_REQUESTED, false)
 
-        if (!forceDiscoverable && (lastHost != null || alreadyRequested)) {
+        if (lastHost != null || alreadyRequested) {
             finish()
             return
         }
 
-        val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+        val adapter = (getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
         if (adapter == null || !adapter.isEnabled) {
             finish()
             return
         }
 
-        if (!forceDiscoverable) {
-            prefs.edit().putBoolean(KEY_DISCOVERABLE_REQUESTED, true).apply()
-        }
+        prefs.edit().putBoolean(KEY_DISCOVERABLE_REQUESTED, true).apply()
 
         val intent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
             putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, DISCOVERABLE_SECONDS)
